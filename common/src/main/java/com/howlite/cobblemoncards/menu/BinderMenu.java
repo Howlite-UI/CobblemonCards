@@ -7,12 +7,15 @@ import com.howlite.cobblemoncards.item.custom.BinderItem;
 import com.howlite.cobblemoncards.item.custom.BinderTier;
 import com.howlite.cobblemoncards.util.PlatformHelper;
 import net.minecraft.core.NonNullList;
+import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
@@ -21,21 +24,32 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Predicate;
 import com.howlite.cobblemoncards.util.BinderLocator;
 
 public class BinderMenu extends AbstractContainerMenu {
     public static final int SLOTS_PER_PAGE = 12; // 4x3
     private final ItemStack binderStack;
-    private final Container binderContainer;
+    private final BinderLocator locator;
+    private final Player player;
+    private final boolean isServerSide;
+    private final DataComponentType<List<ItemStack>> contentsComponent;
+    private final DataComponentType<CardData> cardDataComponent;
+    private final Predicate<ItemStack> binderValidator;
+    private final Predicate<ItemStack> cardValidator;
+    private final int lockedInventorySlot;
+    private final boolean lockedOffhand;
+    private final SimpleContainer binderContainer;
     private int currentPage = 0;
     private final BinderTier tier;
+    private boolean suppressSave = false;
 
     public BinderMenu(int containerId, Inventory playerInventory) {
-        this(containerId, playerInventory, ItemStack.EMPTY);
+        this(containerId, playerInventory, null, ItemStack.EMPTY);
     }
 
     public BinderMenu(int containerId, Inventory playerInventory, BinderLocator locator) {
-        this(containerId, playerInventory, locator != null ? locator.findItem(playerInventory.player) : ItemStack.EMPTY);
+        this(containerId, playerInventory, locator, locator != null ? locator.findItem(playerInventory.player) : ItemStack.EMPTY);
     }
 
     public static BinderLocator findActiveBinderLocator(Player player) {
@@ -93,24 +107,65 @@ public class BinderMenu extends AbstractContainerMenu {
     }
 
     public BinderMenu(int containerId, Inventory playerInventory, ItemStack binderStack) {
-        super(ModMenuTypes.BINDER_MENU, containerId);
+        this(containerId, playerInventory, null, binderStack);
+    }
+
+    private BinderMenu(int containerId, Inventory playerInventory, BinderLocator locator, ItemStack binderStack) {
+        this(
+                ModMenuTypes.BINDER_MENU,
+                containerId,
+                playerInventory,
+                locator,
+                binderStack,
+                playerInventory.player != null
+                        && playerInventory.player.level() != null
+                        && !playerInventory.player.level().isClientSide(),
+                ModDataComponents.BINDER_CONTENTS,
+                ModDataComponents.CARD_DATA,
+                stack -> !stack.isEmpty() && stack.getItem() instanceof BinderItem,
+                stack -> stack.getItem() instanceof CardItem
+        );
+    }
+
+    BinderMenu(
+            MenuType<?> menuType,
+            int containerId,
+            Inventory playerInventory,
+            BinderLocator locator,
+            ItemStack binderStack,
+            boolean isServerSide,
+            DataComponentType<List<ItemStack>> contentsComponent,
+            DataComponentType<CardData> cardDataComponent,
+            Predicate<ItemStack> binderValidator,
+            Predicate<ItemStack> cardValidator
+    ) {
+        super(menuType, containerId);
+        this.player = playerInventory.player;
+        this.isServerSide = isServerSide;
+        this.contentsComponent = contentsComponent;
+        this.cardDataComponent = cardDataComponent;
+        this.binderValidator = binderValidator;
+        this.cardValidator = cardValidator;
+        this.locator = locator;
         this.binderStack = binderStack;
         this.tier = (binderStack.getItem() instanceof BinderItem binder) ? binder.getTier() : BinderTier.LEATHER;
-        
+        this.lockedInventorySlot = resolveLockedInventorySlot(playerInventory, locator, binderStack);
+        this.lockedOffhand = resolveLockedOffhand(playerInventory, locator, binderStack);
+
         int totalSlots = tier.getMaxSlots(SLOTS_PER_PAGE);
         this.binderContainer = new SimpleContainer(totalSlots);
 
-        // Read from BINDER_CONTENTS (new, unlimited). Fall back to vanilla CONTAINER for
-        // backward-compatibility with saves created before the 256-item fix.
-        List<ItemStack> savedItems = binderStack.get(ModDataComponents.BINDER_CONTENTS);
-        if (savedItems == null) {
-            // Migration path: old binders stored data in DataComponents.CONTAINER (max 256).
-            NonNullList<ItemStack> legacy = NonNullList.withSize(Math.min(totalSlots, 256), ItemStack.EMPTY);
-            binderStack.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).copyInto(legacy);
-            savedItems = legacy;
+        this.suppressSave = true;
+        try {
+            loadStackIntoContainer(binderStack, this.binderContainer, this.contentsComponent);
+        } finally {
+            this.suppressSave = false;
         }
-        for (int i = 0; i < Math.min(savedItems.size(), totalSlots); i++) {
-            this.binderContainer.setItem(i, savedItems.get(i));
+
+        // Persist every slot mutation immediately onto the binder stack on the server so a
+        // server restart, disconnect, or crash while the GUI is open never loses cards.
+        if (this.isServerSide) {
+            this.binderContainer.addListener(container -> this.saveToBinderStack());
         }
 
         // Only register the 12 visible slots for the active page (48 slots total with player inventory)
@@ -135,6 +190,105 @@ public class BinderMenu extends AbstractContainerMenu {
 
         for (int col = 0; col < 9; ++col) {
             this.addSlot(new LockedSlot(playerInventory, col, invX + col * 18, invY + 58));
+        }
+    }
+
+    private static int resolveLockedInventorySlot(Inventory playerInventory, BinderLocator locator, ItemStack binderStack) {
+        if (locator != null) {
+            return switch (locator.type()) {
+                case HAND -> locator.index() == 0 ? playerInventory.selected : -1;
+                case INVENTORY -> locator.index();
+                case ACCESSORY -> -1;
+            };
+        }
+        if (!binderStack.isEmpty()) {
+            for (int i = 0; i < playerInventory.items.size(); i++) {
+                if (playerInventory.items.get(i) == binderStack) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static boolean resolveLockedOffhand(Inventory playerInventory, BinderLocator locator, ItemStack binderStack) {
+        if (locator != null) {
+            return locator.type() == BinderLocator.Type.HAND && locator.index() != 0;
+        }
+        return !binderStack.isEmpty()
+                && !playerInventory.offhand.isEmpty()
+                && playerInventory.offhand.get(0) == binderStack;
+    }
+
+    static void loadStackIntoContainer(ItemStack sourceStack, Container container) {
+        loadStackIntoContainer(sourceStack, container, ModDataComponents.BINDER_CONTENTS);
+    }
+
+    static void loadStackIntoContainer(
+            ItemStack sourceStack,
+            Container container,
+            DataComponentType<List<ItemStack>> contentsComponent
+    ) {
+        if (sourceStack == null || sourceStack.isEmpty()) {
+            return;
+        }
+        int totalSlots = container.getContainerSize();
+        // Read from BINDER_CONTENTS (new, unlimited). Fall back to vanilla CONTAINER for
+        // backward-compatibility with saves created before the 256-item fix.
+        List<ItemStack> savedItems = sourceStack.get(contentsComponent);
+        if (savedItems == null) {
+            // Migration path: old binders stored data in DataComponents.CONTAINER (max 256).
+            NonNullList<ItemStack> legacy = NonNullList.withSize(Math.min(totalSlots, 256), ItemStack.EMPTY);
+            sourceStack.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).copyInto(legacy);
+            savedItems = legacy;
+        }
+        for (int i = 0; i < Math.min(savedItems.size(), totalSlots); i++) {
+            ItemStack saved = savedItems.get(i);
+            container.setItem(i, saved.isEmpty() ? ItemStack.EMPTY : saved.copy());
+        }
+    }
+
+    static void writeContainerToStack(Container container, ItemStack targetStack) {
+        writeContainerToStack(container, targetStack, ModDataComponents.BINDER_CONTENTS);
+    }
+
+    static void writeContainerToStack(
+            Container container,
+            ItemStack targetStack,
+            DataComponentType<List<ItemStack>> contentsComponent
+    ) {
+        int lastNonEmpty = -1;
+        for (int i = container.getContainerSize() - 1; i >= 0; i--) {
+            if (!container.getItem(i).isEmpty()) {
+                lastNonEmpty = i;
+                break;
+            }
+        }
+        List<ItemStack> items = new ArrayList<>(lastNonEmpty + 1);
+        for (int i = 0; i <= lastNonEmpty; i++) {
+            ItemStack slotStack = container.getItem(i);
+            items.add(slotStack.isEmpty() ? ItemStack.EMPTY : slotStack.copy());
+        }
+        // Save defensive copies to the unlimited BINDER_CONTENTS component so live container
+        // mutations can never corrupt the stored component list.
+        targetStack.set(contentsComponent, Collections.unmodifiableList(items));
+        // Clear the old vanilla CONTAINER key to avoid confusion on legacy reads.
+        targetStack.remove(DataComponents.CONTAINER);
+    }
+
+    private void saveToBinderStack() {
+        if (!this.isServerSide || this.suppressSave) {
+            return;
+        }
+        if (!this.binderValidator.test(this.binderStack)) {
+            return;
+        }
+        if (this.locator != null && this.player != null && this.locator.findItem(this.player) != this.binderStack) {
+            return;
+        }
+        writeContainerToStack(this.binderContainer, this.binderStack, this.contentsComponent);
+        if (this.player != null) {
+            this.player.getInventory().setChanged();
         }
     }
 
@@ -165,17 +319,10 @@ public class BinderMenu extends AbstractContainerMenu {
     public void sort(int sortMode) {
         List<ItemStack> cards = new ArrayList<>();
         int totalSlots = tier.getMaxSlots(SLOTS_PER_PAGE);
-        for (int i = 0; i < totalSlots; i++) {
-            ItemStack stack = this.binderContainer.getItem(i);
-            if (!stack.isEmpty()) {
-                cards.add(stack);
-                this.binderContainer.setItem(i, ItemStack.EMPTY);
-            }
-        }
-        
+
         Comparator<ItemStack> comparator = (s1, s2) -> {
-            CardData d1 = s1.get(ModDataComponents.CARD_DATA);
-            CardData d2 = s2.get(ModDataComponents.CARD_DATA);
+            CardData d1 = s1.get(this.cardDataComponent);
+            CardData d2 = s2.get(this.cardDataComponent);
             if (d1 == null && d2 == null) return 0;
             if (d1 == null) return 1;
             if (d2 == null) return -1;
@@ -197,12 +344,26 @@ public class BinderMenu extends AbstractContainerMenu {
                 default -> 0;
             };
         };
-        
-        cards.sort(comparator);
-        
-        for (int i = 0; i < cards.size() && i < totalSlots; i++) {
-            this.binderContainer.setItem(i, cards.get(i));
+
+        this.suppressSave = true;
+        try {
+            for (int i = 0; i < totalSlots; i++) {
+                ItemStack stack = this.binderContainer.getItem(i);
+                if (!stack.isEmpty()) {
+                    cards.add(stack);
+                    this.binderContainer.setItem(i, ItemStack.EMPTY);
+                }
+            }
+
+            cards.sort(comparator);
+
+            for (int i = 0; i < cards.size() && i < totalSlots; i++) {
+                this.binderContainer.setItem(i, cards.get(i));
+            }
+        } finally {
+            this.suppressSave = false;
         }
+        this.saveToBinderStack();
         this.broadcastChanges();
     }
 
@@ -210,24 +371,27 @@ public class BinderMenu extends AbstractContainerMenu {
     public int getMaxPages() { return tier.getPages(); }
 
     @Override
+    public void clicked(int slotId, int button, ClickType clickType, Player player) {
+        if (clickType == ClickType.SWAP) {
+            if ((this.lockedInventorySlot >= 0 && button == this.lockedInventorySlot)
+                    || (this.lockedOffhand && button == 40)) {
+                return;
+            }
+        }
+        if (slotId >= 0 && slotId < this.slots.size()) {
+            Slot slot = this.slots.get(slotId);
+            if (slot instanceof LockedSlot lockedSlot && lockedSlot.isLockedSlot()) {
+                return;
+            }
+        }
+        super.clicked(slotId, button, clickType, player);
+    }
+
+    @Override
     public void removed(Player player) {
         super.removed(player);
-        if (!player.level().isClientSide()) {
-            int lastNonEmpty = -1;
-            for (int i = binderContainer.getContainerSize() - 1; i >= 0; i--) {
-                if (!this.binderContainer.getItem(i).isEmpty()) {
-                    lastNonEmpty = i;
-                    break;
-                }
-            }
-            List<ItemStack> items = new ArrayList<>(lastNonEmpty + 1);
-            for (int i = 0; i <= lastNonEmpty; i++) {
-                items.add(this.binderContainer.getItem(i));
-            }
-            // Save to the unlimited BINDER_CONTENTS component.
-            binderStack.set(ModDataComponents.BINDER_CONTENTS, Collections.unmodifiableList(items));
-            // Clear the old vanilla CONTAINER key to avoid confusion on legacy reads.
-            binderStack.remove(DataComponents.CONTAINER);
+        if (player != null && player.level() != null && !player.level().isClientSide()) {
+            this.saveToBinderStack();
             PlatformHelper.INSTANCE.refreshEquippedModifiers(player);
         }
     }
@@ -236,16 +400,26 @@ public class BinderMenu extends AbstractContainerMenu {
     public ItemStack quickMoveStack(Player player, int index) {
         ItemStack newStack = ItemStack.EMPTY;
         Slot slot = this.slots.get(index);
-        if (slot != null && slot.hasItem()) {
-            ItemStack originalStack = slot.getItem();
-            newStack = originalStack.copy();
+        if (slot == null || !slot.hasItem()) {
+            return ItemStack.EMPTY;
+        }
+        if (slot instanceof LockedSlot lockedSlot && lockedSlot.isLockedSlot()) {
+            return ItemStack.EMPTY;
+        }
 
+        ItemStack originalStack = slot.getItem();
+        newStack = originalStack.copy();
+        boolean binderModified = false;
+
+        this.suppressSave = true;
+        try {
             if (index < SLOTS_PER_PAGE) {
                 if (!this.moveItemStackTo(originalStack, SLOTS_PER_PAGE, this.slots.size(), true)) {
                     return ItemStack.EMPTY;
                 }
+                binderModified = true;
             } else {
-                if (originalStack.getItem() instanceof CardItem) {
+                if (this.cardValidator.test(originalStack)) {
                     // Try current page first, then fall back to any empty slot in the binder.
                     boolean moved = this.moveItemStackTo(originalStack, 0, SLOTS_PER_PAGE, false);
                     if (!originalStack.isEmpty()) {
@@ -264,6 +438,7 @@ public class BinderMenu extends AbstractContainerMenu {
                     if (!moved) {
                         return ItemStack.EMPTY;
                     }
+                    binderModified = true;
                 } else {
                     return ItemStack.EMPTY;
                 }
@@ -274,13 +449,25 @@ public class BinderMenu extends AbstractContainerMenu {
             } else {
                 slot.setChanged();
             }
+        } finally {
+            this.suppressSave = false;
+        }
+
+        if (binderModified) {
+            this.saveToBinderStack();
         }
         return newStack;
     }
 
     @Override
     public boolean stillValid(Player player) {
-        return !binderStack.isEmpty() && binderStack.getItem() instanceof BinderItem;
+        if (!this.binderValidator.test(this.binderStack)) {
+            return false;
+        }
+        if (this.locator != null && player != null && player.level() != null && !player.level().isClientSide()) {
+            return this.locator.findItem(player) == this.binderStack;
+        }
+        return true;
     }
 
     private static class PagedCardSlot extends Slot {
@@ -308,7 +495,9 @@ public class BinderMenu extends AbstractContainerMenu {
             int idx = getBackingIndex();
             if (idx < this.container.getContainerSize()) {
                 this.container.setItem(idx, stack);
-                this.setChanged();
+                if (!(this.container instanceof SimpleContainer)) {
+                    this.setChanged();
+                }
             }
         }
 
@@ -320,7 +509,7 @@ public class BinderMenu extends AbstractContainerMenu {
 
         @Override
         public boolean mayPlace(ItemStack stack) {
-            return stack.getItem() instanceof CardItem;
+            return this.menu.cardValidator.test(stack);
         }
     }
 
@@ -328,13 +517,19 @@ public class BinderMenu extends AbstractContainerMenu {
         public LockedSlot(Container container, int index, int x, int y) {
             super(container, index, x, y);
         }
+
+        boolean isLockedSlot() {
+            return lockedInventorySlot >= 0 && this.getContainerSlot() == lockedInventorySlot;
+        }
+
         @Override
         public boolean mayPickup(Player player) {
-            return !this.getItem().equals(binderStack);
+            return !isLockedSlot() && this.getItem() != binderStack;
         }
+
         @Override
         public boolean mayPlace(ItemStack stack) {
-            return !stack.equals(binderStack);
+            return !isLockedSlot() && stack != binderStack;
         }
     }
 }
